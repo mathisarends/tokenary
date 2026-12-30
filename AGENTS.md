@@ -1,8 +1,7 @@
 # Working on tokenary
 
 Tokenary is a Python 3.13+ library that estimates LLM token costs. Start with
-[README.md](README.md). Documentation is in English; `tickets/` records completed
-reviews of 0.2 and historical evidence, not the current API or backlog.
+[README.md](README.md). Documentation is in English.
 
 ## Repository map
 
