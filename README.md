@@ -1,62 +1,123 @@
-# tokenary
+# 🧾 tokenary
 
-Estimate what LLM token usage costs at API list prices. Pass a response's usage
-object, get USD. Prices come from
-[LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
-and ship with the package, so no setup or network access is needed.
+[![CI](https://github.com/mathisarends/tokenary/actions/workflows/ci.yaml/badge.svg)](https://github.com/mathisarends/tokenary/actions/workflows/ci.yaml)
+![Python](https://img.shields.io/badge/python-3.13%2B-blue)
+[![PyPI](https://img.shields.io/pypi/v/tokenary)](https://pypi.org/project/tokenary/)
+
+Estimate LLM token costs in Python. Pass an OpenAI or Anthropic usage object
+to get a USD breakdown for input, cache reads, cache writes and output.
+tokenary bundles [LiteLLM's list prices](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
+so you can price requests offline.
+
+## Quickstart
+
+You'll need Python 3.13+ and Git. The examples use the 0.3 API on `main`.
 
 ```bash
-pip install tokenary
+pip install git+https://github.com/mathisarends/tokenary.git@main
 ```
 
-Requires Python 3.13 or newer.
-
-## Estimate a cost
+Try it without an API key. Of the 5,000 prompt tokens in this Chat Completions
+response, 4,096 came from the cache.
 
 ```python
 from tokenary import estimate
 
-cost = estimate(response.model, response.usage)
+usage = {
+    "prompt_tokens": 5000,
+    "prompt_tokens_details": {"cached_tokens": 4096},
+    "completion_tokens": 700,
+}
+cost = estimate("gpt-4o", usage)
 
-cost.total_cost  # USD
-cost.input_cost, cost.cache_read_cost, cost.cache_write_cost, cost.output_cost
-cost.source      # "list_price" or "unpriced"
+print(f"Uncached input  ${cost.input_cost:.5f}")
+print(f"Cached input    ${cost.cache_read_cost:.5f}")
+print(f"Output          ${cost.output_cost:.5f}")
+print(f"Total           ${cost.total_cost:.5f}")
 ```
 
-`usage` can be an SDK object or a dict from OpenAI (Responses, Chat Completions,
-Embeddings) or Anthropic; the format is recognized automatically. An unknown model
-does not raise: its estimate has the source `"unpriced"` and costs of zero.
+```text
+Uncached input  $0.00226
+Cached input    $0.00512
+Output          $0.00700
+Total           $0.01438
+```
 
-## Track usage
+## Price an SDK response
 
-Store the token counts per request and price them when you show them:
+Pass `response.usage` directly from OpenAI Responses, Chat Completions,
+Embeddings or Anthropic Messages. Dictionaries work too.
+
+```python
+cost = estimate(response.model, response.usage)
+
+if cost.source == "unpriced":
+    print(f"No price for {cost.model}")
+else:
+    print(f"{cost.model}  ${cost.total_cost:.5f}")
+```
+
+A missing price gives you zero for every cost, so check `source` before
+counting a request as free. Negative counts and unrecognized usage raise
+`ValueError`.
+
+Model lookup ignores case, follows LiteLLM aliases and accepts names like
+`anthropic/claude-sonnet-4-5[1m]`. tokenary never substitutes another
+vendor's price.
+
+## Save usage and price it later
+
+Keep one record per request. When the full prompt, including cached tokens,
+exceeds a model's long-context threshold, the higher tier applies to the
+whole request.
 
 ```python
 from tokenary import TokenUsage, estimate
 
 usage = TokenUsage.from_provider(response.usage)
-row = usage.model_dump()  # Plain integers for your database
+row = {"model": response.model, "usage": usage.model_dump()}
 
-cost = estimate(model, TokenUsage(**row))
+# Later, when you build a report
+cost = estimate(row["model"], TokenUsage(**row["usage"]))
 ```
 
-| Counter | Meaning |
-| --- | --- |
-| `uncached_input_tokens` | Prompt tokens billed at the normal input price |
-| `cache_read_tokens` | Prompt tokens read from the cache |
-| `cache_write_tokens` | Prompt tokens written to the cache |
-| `cache_write_long_tokens` | Part of the writes with a 1-hour (Anthropic) or 12-hour (OpenAI) lifetime |
-| `output_tokens` | All output tokens, including reasoning |
-| `reasoning_tokens` | Part of the output; informational, billed as output |
+Save `cost.total_cost` alongside the counts if the original estimate should
+stay fixed. See [the usage report example](https://github.com/mathisarends/tokenary/blob/main/examples/track_usage.py)
+for a total across models.
 
-`usage.input_tokens` is the whole prompt. Create a `TokenUsage` yourself for other
-providers. Old usage is priced with the catalog you pass, so also store
-`total_cost` if past amounts must never change. Keep one record per request:
-long-context prices depend on the size of each prompt.
+## Price a custom model
 
-## Keep prices current
+For other providers, split the prompt into uncached input, cache reads and
+cache writes. Try the same request at $1 per million input tokens and
+$5 per million output tokens.
 
-The bundled prices are as old as the installed version. Opt into current ones:
+```python
+from tokenary import PricingCatalog, TokenUsage, estimate
+
+usage = TokenUsage(
+    uncached_input_tokens=904,
+    cache_read_tokens=4096,
+    output_tokens=700,
+)
+catalog = PricingCatalog(
+    {"my-model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6}}
+)
+cost = estimate("my-model", usage, catalog=catalog)
+print(f"${cost.total_cost:.5f}")  # $0.00850
+```
+
+`usage.input_tokens` totals all three parts of the prompt. Without a separate
+cache rate, all 5,000 tokens use the input rate.
+
+Include long-lived writes in `cache_write_tokens` and reasoning in
+`output_tokens`. The two optional counters are subsets of those totals.
+`cache_write_long_tokens` tracks 1-hour Anthropic or 12-hour OpenAI writes.
+`reasoning_tokens` tracks how much of the output went to reasoning.
+
+## Refresh or pin prices
+
+`estimate()` always runs offline. To pick up price changes between releases,
+ask for a fresh catalog inside an async function.
 
 ```python
 from tokenary import PricingCatalog, estimate
@@ -65,41 +126,24 @@ catalog = await PricingCatalog.live()
 cost = estimate(response.model, response.usage, catalog=catalog)
 ```
 
-`live()` downloads at most once per 24 hours (`max_age=timedelta(...)`) and is cheap
-to await per request. Prices are cached in memory and in `tokenary/prices.json.gz`
-below `XDG_CACHE_HOME`, `LOCALAPPDATA` or `~/.cache`. If a refresh fails, it warns,
-returns the newest prices available offline and tries again after a minute.
-`catalog.updated_at` tells how old the prices are.
+`live()` reuses prices in memory and on disk for 24 hours by default.
+Set `max_age` to a `datetime.timedelta` to change that interval. If a download
+fails, tokenary warns, uses the newest cached or bundled prices and waits a
+minute before the next attempt. Check `catalog.updated_at` for the timestamp.
 
-To pin prices, use `catalog.save("prices.json.gz")` and
-`PricingCatalog.from_file("prices.json.gz")`. For your own prices, pass a dict in
-LiteLLM's format:
+To reproduce a report, save the catalog and load it again next time.
 
 ```python
-catalog = PricingCatalog(
-    {"my-model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6}}
-)
+catalog.save("prices.json.gz")
+pinned = PricingCatalog.from_file("prices.json.gz")
+cost = estimate(response.model, response.usage, catalog=pinned)
 ```
 
-## Model names
+## What the estimate covers
 
-Besides exact LiteLLM names, lookups ignore case, follow LiteLLM's aliases such as
-`claude-opus-latest`, drop suffixes like `[1m]` and accept a model maker's own
-prefix (`anthropic/claude-...`) or its absence (`mistral-large-latest`). A
-reseller's price is never guessed from another vendor's.
+tokenary estimates token costs at standard rates. Batch, flex, fast and
+priority pricing can change your bill. Reasoning uses the output rate and
+audio tokens use text rates. The estimate excludes fees for tools, images
+and storage.
 
-Catalog entries also carry [model limits and capabilities](docs/model-metadata.md).
-
-## What an estimate leaves out
-
-Estimates are API-equivalent list prices, not your bill. They cover tokens only:
-
-- Fees for web search and other tools, images, or storage are not included.
-- Audio tokens are priced as text, which is usually too low.
-- Priority, fast, flex and batch requests are priced at the standard rate.
-- Reasoning tokens use the output price, even for the few models with a separate one.
-- Cache tokens without a published price use the normal input price.
-
-## More
-
-[Upgrading from 0.2](docs/migration.md) · [Development](docs/development.md)
+[Model limits and capabilities](https://github.com/mathisarends/tokenary/blob/main/docs/model-metadata.md) · [Upgrading from 0.2](https://github.com/mathisarends/tokenary/blob/main/docs/migration.md) · [Development](https://github.com/mathisarends/tokenary/blob/main/docs/development.md)
