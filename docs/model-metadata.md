@@ -1,27 +1,19 @@
-[Documentation](README.md) · [Quick start](../README.md)
-
 # Model limits and capabilities
 
-Each catalog entry exposes prices and optional LiteLLM model metadata through
-the same `ModelPricing` object. Inspect the bundled offline catalog with the
-public `get_default_catalog()` function:
+Catalog entries carry optional LiteLLM metadata next to the prices:
 
 ```python
-from tokenary import get_default_catalog
+from tokenary import PricingCatalog
 
-catalog = get_default_catalog()
-model = catalog.models["gpt-4o"]
+model = PricingCatalog.bundled().find("gpt-4o")
 print(model.max_input_tokens)
-print(model.max_output_tokens)
 print(model.supports_function_calling)
 print(model.supports_prompt_caching)
-print(model.prompt_cache_min_tokens)
 ```
 
-Importing the function performs no resource reads or network I/O. Calling it
-opens the name/provider index; looking up a model opens only its provider resource
-and validates that model. Repeated lookups reuse the validated object. The
-full `ModelName` enum is not constructed by these calls.
+`find()` accepts the same spellings as `estimate()` and returns `None` for unknown
+models. `catalog.models` maps exact names to entries, for example to list all models.
+Catalogs from `PricingCatalog.live()` contain current metadata.
 
 ## Available metadata
 
@@ -59,35 +51,10 @@ even when Tokenary has no typed field for them. Inspect them with
 `model.model_extra` or include them in `model.model_dump()`. They are not
 interpreted or validated as known capabilities.
 
-## Limits describe the source snapshot
+## Limits are informational
 
-Metadata comes from the same pinned LiteLLM snapshot as the prices, rather than
-probing a provider or a running proxy. Coverage varies by model and provider.
-See [LiteLLM's metadata specification](https://docs.litellm.ai/docs/provider_registration/add_model_pricing).
-
-Input and output limits are copied independently. Tokenary does not add them to
-derive a combined context window or infer either limit from legacy `max_tokens`:
-LiteLLM documents that legacy field as potentially referring to input or output.
-
-Metadata is informational. `calculate()` continues to price the supplied usage
-even if it exceeds a listed limit or uses a capability marked `False`. It does
-not reject deprecated models, choose API endpoints, select reasoning settings,
-or enforce cache minimums. Supported billing rates and inclusive usage rules
-still determine the calculation; see [usage and billing](usage.md).
-
-## Custom catalogs and live refresh
-
-Generated Python, JSON and gzip catalogs retain these fields. Access a generated
-module through `CATALOG.models["model-id"]`, or inspect `catalog.models` after
-loading a JSON/gzip catalog. Existing catalogs remain readable; regenerate them
-from a source containing metadata to populate previously missing fields.
-
-`LivePricingCatalog` refreshes metadata together with prices. Inspect
-`(await prices.get_catalog()).models["model-id"]`; the same metadata survives
-disk-cache reuse, while previously returned catalog snapshots keep their values.
-See [custom catalogs](catalogs.md) and [live pricing](live-pricing.md).
-
-Selected-catalog checksums cover retained metadata as well as prices and enum
-names. A capability-only change therefore changes the catalog checksum, even
-when the estimated cost stays the same. The source checksum continues to cover
-the full raw source.
+Metadata comes from LiteLLM, not from probing a provider, and coverage varies.
+Input and output limits are copied independently. Do not add them to derive a
+context window or infer either from the legacy `max_tokens`, which can refer to
+input or output. `estimate()` prices the usage it is given even if it exceeds a
+limit.

@@ -1,35 +1,35 @@
-"""Compact offline catalogs with validation only for models actually used."""
+"""Model prices by name, validated only for the models actually used."""
 
 import gzip
 import json
-import re
+import os
+import zlib
 from collections.abc import Iterator, Mapping
-from copy import deepcopy
-from dataclasses import dataclass
-from enum import StrEnum
-from functools import cached_property, lru_cache
+from datetime import UTC, datetime, timedelta
+from functools import cache, cached_property
 from importlib.resources import files
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Self
 
-from ._model_names import make_enum_names
-from ._serialization import content_hash
 from .pricing import ModelPricing
 
-CATALOG_FORMAT_VERSION = 1
-BUNDLE_FORMAT_VERSION = 1
-PROVIDER_FILENAME = re.compile(r"[a-z0-9-]+-[a-f0-9]{64}\.json\.gz")
-
-
-@dataclass(frozen=True)
-class CatalogMetadata:
-    source: str
-    source_sha256: str
-    catalog_sha256: str
+# LiteLLM lists these vendors' own APIs only as "<vendor>/<model>".
+_FIRST_PARTY_PREFIXES = (
+    "gemini",
+    "mistral",
+    "xai",
+    "deepseek",
+    "moonshot",
+    "zai",
+    "minimax",
+    "meta",
+)
 
 
 class _LazyPricings(Mapping[str, ModelPricing]):
-    def __init__(self, models: Mapping[str, dict[str, object]]) -> None:
-        self._raw = deepcopy(dict(models))
+    def __init__(self, raw: Mapping[str, Mapping[str, object]]) -> None:
+        self._raw = raw
         self._validated: dict[str, ModelPricing] = {}
 
     def __getitem__(self, model: str) -> ModelPricing:
@@ -44,157 +44,117 @@ class _LazyPricings(Mapping[str, ModelPricing]):
         return len(self._raw)
 
 
-class _ProviderPricings(Mapping[str, ModelPricing]):
-    def __init__(self, index: dict[str, object]) -> None:
-        self._index = index["model_providers"]
-        self._checksums = index["provider_checksums"]
-        self._providers: dict[str, PricingCatalog] = {}
-        self._validated: dict[str, ModelPricing] = {}
-
-    def __getitem__(self, model: str) -> ModelPricing:
-        if model not in self._validated:
-            filename = self._index[model]
-            if filename not in self._providers:
-                resource = files("tokenary").joinpath("data/providers", filename)
-                catalog = PricingCatalog._from_bytes(resource.read_bytes())
-                if catalog.metadata.catalog_sha256 != self._checksums[filename]:
-                    raise ValueError(f"Bundled provider checksum mismatch: {filename}")
-                self._providers[filename] = catalog
-            self._validated[model] = self._providers[filename].models[model]
-        return self._validated[model]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._index)
-
-    def __len__(self) -> int:
-        return len(self._index)
-
-
 class PricingCatalog:
+    """Prices in LiteLLM's format: model name to a dict of price fields.
+
+    `models` looks up exact names; `find` also accepts the spellings that
+    providers and tools report.
+    """
+
     def __init__(
         self,
-        models: Mapping[str, dict[str, object]],
+        prices: Mapping[str, object],
         *,
-        enum_names: Mapping[str, str] | None = None,
-        metadata: CatalogMetadata | None = None,
+        updated_at: datetime | None = None,
     ) -> None:
-        self._prices = _LazyPricings(models)
-        self.models: Mapping[str, ModelPricing] = self._prices
-        self.enum_names = make_enum_names(models, enum_names)
-        self.metadata = metadata
-
-    @property
-    def loaded_model_count(self) -> int:
-        """Number of models validated so far, independent of catalog size."""
-        return len(self._prices._validated)
-
-    @cached_property
-    def model_enum(self) -> type[StrEnum]:
-        return StrEnum(
-            "ModelName",
-            {alias: model for model, alias in self.enum_names.items()},
-            module="tokenary",
-        )
+        self._raw = {
+            name: entry
+            for name, entry in prices.items()
+            if name != "sample_spec" and isinstance(entry, Mapping)
+        }
+        self.models: Mapping[str, ModelPricing] = _LazyPricings(self._raw)
+        self.updated_at = updated_at
 
     @classmethod
-    def from_raw_prices(cls, raw_prices: Mapping[str, object]) -> "PricingCatalog":
-        return cls(
-            {
-                name: data
-                for name, data in raw_prices.items()
-                if name != "sample_spec" and isinstance(data, dict)
-            }
-        )
+    @cache
+    def bundled(cls) -> Self:
+        """The offline prices shipped with this version."""
+        resource = files("tokenary").joinpath("data/prices.json.gz")
+        return cls._decode(resource.read_bytes())
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, object]) -> "PricingCatalog":
-        if payload.get("format_version") != CATALOG_FORMAT_VERSION:
-            raise ValueError("Unsupported catalog format version")
-        models = payload.get("models")
-        names = payload.get("enum_names")
-        metadata = payload.get("metadata")
-        if not isinstance(models, dict) or not isinstance(names, dict):
-            raise ValueError("Catalog must contain models and enum_names objects")
-        if not isinstance(metadata, dict):
-            raise ValueError("Catalog must contain metadata")
-        metadata_fields = {"source", "source_sha256", "catalog_sha256"}
-        if set(metadata) != metadata_fields or any(
-            not isinstance(value, str) for value in metadata.values()
-        ):
-            raise ValueError(
-                "Catalog metadata fields must be source and SHA-256 strings"
+    async def live(cls, *, max_age: timedelta = timedelta(hours=24)) -> Self:
+        """Current upstream prices, downloaded at most once per max_age.
+
+        Cheap to await per request: the result is kept in memory and on disk.
+        If a refresh fails, warns and returns the newest prices available offline.
+        """
+        from .live import load_live_catalog
+
+        return await load_live_catalog(max_age)
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> Self:
+        """Load prices written by save()."""
+        return cls._decode(Path(path).read_bytes())
+
+    def save(self, path: str | Path) -> None:
+        """Pin these prices to a file, replacing it atomically."""
+        payload = {
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "models": self._raw,
+        }
+        content = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            temporary.write_bytes(gzip.compress(content, mtime=0))
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @classmethod
+    def _decode(cls, content: bytes) -> Self:
+        try:
+            payload = json.loads(gzip.decompress(content))
+            updated_at = payload["updated_at"]
+            return cls(
+                payload["models"],
+                updated_at=datetime.fromisoformat(updated_at).astimezone(UTC)
+                if updated_at
+                else None,
             )
-        if set(models) != set(names):
-            raise ValueError("Catalog model names do not match pricing entries")
-        if any(not isinstance(data, dict) for data in models.values()):
-            raise ValueError("Catalog pricing entries must be objects")
-        actual_hash = content_hash({"models": models, "enum_names": names})
-        parsed_metadata = CatalogMetadata(**metadata)
-        if actual_hash != parsed_metadata.catalog_sha256:
-            raise ValueError("Catalog checksum does not match its contents")
-        return cls(models, enum_names=names, metadata=parsed_metadata)
+        except (
+            OSError,
+            EOFError,
+            zlib.error,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as error:
+            raise ValueError("Not a tokenary price file") from error
 
-    @classmethod
-    def from_file(cls, path: str | Path) -> "PricingCatalog":
-        return cls._from_bytes(Path(path).read_bytes())
+    def find(self, model: str) -> ModelPricing | None:
+        """Look up a model by any spelling that identifies it unambiguously."""
+        name = model if model in self._raw else self._resolve(model)
+        followed = set()
+        while name is not None and name not in followed:
+            pricing = self.models.get(name)
+            if pricing is None or pricing.alias_of is None:
+                return pricing
+            followed.add(name)
+            name = pricing.alias_of
+        return None
 
-    @classmethod
-    def _from_bytes(cls, content: bytes) -> "PricingCatalog":
-        if content.startswith(b"\x1f\x8b"):
-            content = gzip.decompress(content)
-        payload = json.loads(content)
-        if not isinstance(payload, dict):
-            raise ValueError("Catalog must be a JSON object")
-        return cls.from_dict(payload)
-
-
-@lru_cache(maxsize=1)
-def _get_bundled_index() -> dict[str, object]:
-    resource = files("tokenary").joinpath("data/index.json.gz")
-    payload = json.loads(gzip.decompress(resource.read_bytes()))
-    if payload.get("bundle_format_version") != BUNDLE_FORMAT_VERSION:
-        raise ValueError("Unsupported bundled catalog format version")
-    expected = payload.pop("index_sha256")
-    if content_hash(payload) != expected:
-        raise ValueError("Bundled index checksum does not match its contents")
-    names = payload["enum_names"]
-    providers = payload["model_providers"]
-    checksums = payload["provider_checksums"]
-    if set(names) != set(providers) or set(providers.values()) != set(checksums):
-        raise ValueError("Bundled index model/provider entries do not match")
-    if any(not PROVIDER_FILENAME.fullmatch(name) for name in checksums):
-        raise ValueError("Unsafe bundled provider resource name")
-    make_enum_names(names, names)
-    return payload
-
-
-def get_bundled_enum_names() -> dict[str, str]:
-    """Read naming history without opening any provider prices."""
-    return dict(_get_bundled_index()["enum_names"])
-
-
-@lru_cache(maxsize=1)
-def get_bundled_model_enum() -> type[StrEnum]:
-    return StrEnum(
-        "ModelName",
-        {alias: model for model, alias in get_bundled_enum_names().items()},
-        module="tokenary",
-    )
-
-
-class _BundledCatalog(PricingCatalog):
-    def __init__(self) -> None:
-        index = _get_bundled_index()
-        self._prices = _ProviderPricings(index)
-        self.models = self._prices
-        self.enum_names = dict(index["enum_names"])
-        self.metadata = CatalogMetadata(**index["metadata"])
+    def _resolve(self, model: str) -> str | None:
+        # Claude Code marks context variants as in "claude-sonnet-4-5[1m]".
+        key = model.strip().lower().partition("[")[0]
+        if key in self._names:
+            return self._names[key]
+        prefix, slash, bare = key.partition("/")
+        if slash:
+            # Drop a provider prefix only if the bare name is that provider's own;
+            # resellers and clouds can charge different prices.
+            name = self._names.get(bare)
+            if name and self._raw[name].get("litellm_provider") == prefix:
+                return name
+            return None
+        candidates = (f"{vendor}/{key}" for vendor in _FIRST_PARTY_PREFIXES)
+        return next((self._names[c] for c in candidates if c in self._names), None)
 
     @cached_property
-    def model_enum(self) -> type[StrEnum]:
-        return get_bundled_model_enum()
-
-
-@lru_cache(maxsize=1)
-def get_default_catalog() -> PricingCatalog:
-    return _BundledCatalog()
+    def _names(self) -> dict[str, str]:
+        return {name.lower(): name for name in self._raw}

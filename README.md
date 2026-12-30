@@ -1,74 +1,105 @@
 # tokenary
 
-Calculate LLM API cost estimates in USD from LiteLLM pricing data.
-Use the bundled offline snapshot, generate a catalog for selected models, or
-opt into asynchronous price updates. `calculate()` is synchronous and performs
-no network I/O.
-
-## Install
-
-Requires Python 3.13 or newer.
+Estimate what LLM token usage costs at API list prices. Pass a response's usage
+object, get USD. Prices come from
+[LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
+and ship with the package, so no setup or network access is needed.
 
 ```bash
 pip install tokenary
 ```
 
-## Calculate a cost
+Requires Python 3.13 or newer.
+
+## Estimate a cost
 
 ```python
-from tokenary import calculate
+from tokenary import estimate
 
-result = calculate(model="gpt-4o", input_tokens=1000, output_tokens=500)
-print(result.total_cost)
-print(result.model_dump())  # Category breakdown and pricing checksums
+cost = estimate(response.model, response.usage)
+
+cost.total_cost  # USD
+cost.input_cost, cost.cache_read_cost, cost.cache_write_cost, cost.output_cost
+cost.source      # "list_price" or "unpriced"
 ```
 
-No setup or generation is needed. The default uses prices shipped with the
-installed version, opens requested providers and validates models on demand.
+`usage` can be an SDK object or a dict from OpenAI (Responses, Chat Completions,
+Embeddings) or Anthropic; the format is recognized automatically. An unknown model
+does not raise: its estimate has the source `"unpriced"` and costs of zero.
 
-Input and output counts are **inclusive totals**: reasoning, audio and cache
-counts are subsets. A requested category without a supported rate raises
-`MissingPriceError`. See [usage and billing rules](docs/usage.md).
+## Track usage
 
-## Choose your pricing source
-
-| Need | Use | Guide |
-| --- | --- | --- |
-| Start immediately, fully offline | `calculate(...)` with bundled prices | [Usage](docs/usage.md) |
-| Pin prices or select specific models | Generate a catalog and pass `catalog=CATALOG` | [Custom catalogs](docs/catalogs.md) |
-| Refresh prices in a running application | `await prices.get_catalog()` on a `LivePricingCatalog` | [Live pricing](docs/live-pricing.md) |
-
-For example, generate a small Python catalog:
-
-```bash
-tokenary-generate --models gpt-4o o1 --output my_prices.py
-```
+Store the token counts per request and price them when you show them:
 
 ```python
-from tokenary import calculate
-from my_prices import CATALOG, ModelName
+from tokenary import TokenUsage, estimate
 
-result = calculate(
-    model=ModelName.GPT_4O,
-    input_tokens=1000,
-    output_tokens=500,
-    catalog=CATALOG,
+usage = TokenUsage.from_provider(response.usage)
+row = usage.model_dump()  # Plain integers for your database
+
+cost = estimate(model, TokenUsage(**row))
+```
+
+| Counter | Meaning |
+| --- | --- |
+| `uncached_input_tokens` | Prompt tokens billed at the normal input price |
+| `cache_read_tokens` | Prompt tokens read from the cache |
+| `cache_write_tokens` | Prompt tokens written to the cache |
+| `cache_write_long_tokens` | Part of the writes with a 1-hour (Anthropic) or 12-hour (OpenAI) lifetime |
+| `output_tokens` | All output tokens, including reasoning |
+| `reasoning_tokens` | Part of the output; informational, billed as output |
+
+`usage.input_tokens` is the whole prompt. Create a `TokenUsage` yourself for other
+providers. Old usage is priced with the catalog you pass, so also store
+`total_cost` if past amounts must never change. Keep one record per request:
+long-context prices depend on the size of each prompt.
+
+## Keep prices current
+
+The bundled prices are as old as the installed version. Opt into current ones:
+
+```python
+from tokenary import PricingCatalog, estimate
+
+catalog = await PricingCatalog.live()
+cost = estimate(response.model, response.usage, catalog=catalog)
+```
+
+`live()` downloads at most once per 24 hours (`max_age=timedelta(...)`) and is cheap
+to await per request. Prices are cached in memory and in `tokenary/prices.json.gz`
+below `XDG_CACHE_HOME`, `LOCALAPPDATA` or `~/.cache`. If a refresh fails, it warns,
+returns the newest prices available offline and tries again after a minute.
+`catalog.updated_at` tells how old the prices are.
+
+To pin prices, use `catalog.save("prices.json.gz")` and
+`PricingCatalog.from_file("prices.json.gz")`. For your own prices, pass a dict in
+LiteLLM's format:
+
+```python
+catalog = PricingCatalog(
+    {"my-model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6}}
 )
 ```
 
-Without `--input`, generation downloads the current
-[LiteLLM catalog](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
-once. It does not update the installed default. JSON and gzip catalogs are
-supported too.
+## Model names
 
-## Find the details
+Besides exact LiteLLM names, lookups ignore case, follow LiteLLM's aliases such as
+`claude-opus-latest`, drop suffixes like `[1m]` and accept a model maker's own
+prefix (`anthropic/claude-...`) or its absence (`mistral-large-latest`). A
+reseller's price is never guessed from another vendor's.
 
-- [Model metadata](docs/model-metadata.md) — context limits, capabilities, caching and deprecation.
-- [Documentation index](docs/README.md) — guides, reference and runnable examples.
-- [Usage reference](docs/usage.md) — request fields, adapters, cache and context tiers.
-- [Development](docs/development.md) — setup, checks and catalog regeneration.
-- [Snapshot provenance](data/README.md) — bundled source, checksum and refresh summary.
-- [Migration notes](docs/migration.md) and [performance](docs/performance.md).
-- [Agent instructions](AGENTS.md) — repository map, invariants and verification.
+Catalog entries also carry [model limits and capabilities](docs/model-metadata.md).
 
-Review history and completed implementation tickets live in [tickets/](tickets/README.md).
+## What an estimate leaves out
+
+Estimates are API-equivalent list prices, not your bill. They cover tokens only:
+
+- Fees for web search and other tools, images, or storage are not included.
+- Audio tokens are priced as text, which is usually too low.
+- Priority, fast, flex and batch requests are priced at the standard rate.
+- Reasoning tokens use the output price, even for the few models with a separate one.
+- Cache tokens without a published price use the normal input price.
+
+## More
+
+[Upgrading from 0.2](docs/migration.md) · [Development](docs/development.md)

@@ -1,49 +1,33 @@
-"""Shared pricing schema for generated catalogs and the runtime."""
+"""Token rates and metadata of one model, in LiteLLM's field names."""
 
 import math
 import re
+from dataclasses import dataclass
 from functools import cached_property
-from typing import Annotated, Self
+from typing import Annotated
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    PrivateAttr,
-    StrictBool,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 _TokenLimit = Annotated[int, Field(ge=0)]
+_Rate = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
 
-_TOKEN_TIER = re.compile(r"^(.*)_above_(\d+)([km]?)_tokens$")
-_SPECIALIZED_TOKEN_TIER = re.compile(
-    r"^.*_above_\d+[km]?_tokens_(?:priority|batches|flex|ultrafast|decisions)$"
-)
-_CONTEXT_TIER_MARKER = re.compile(r"_above_.*_tokens", re.IGNORECASE)
+_CONTEXT_TIER = re.compile(r"input_cost_per_token(_above_(\d+)([km]?)_tokens)")
+_UNITS = {"": 1, "k": 1_000, "m": 1_000_000}
 
 
-def _validate_rate(value: object) -> None:
-    if value is None:
-        return
-    if isinstance(value, dict):
-        for nested in value.values():
-            _validate_rate(nested)
-        return
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-    ):
-        raise ValueError("Prices must be finite nonnegative numbers or null")
+@dataclass(frozen=True, slots=True)
+class TokenRates:
+    """USD per token."""
+
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float
+    cache_write_long: float
 
 
-class SearchContextCost(BaseModel):
-    search_context_size_high: float | None = None
-    search_context_size_low: float | None = None
-    search_context_size_medium: float | None = None
+def _first(*rates: float | None) -> float | None:
+    return next((rate for rate in rates if rate is not None), None)
 
 
 class ModelPricing(BaseModel):
@@ -51,6 +35,7 @@ class ModelPricing(BaseModel):
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
+    alias_of: str | None = None
     litellm_provider: str | None = None
     mode: str | None = None
 
@@ -91,26 +76,12 @@ class ModelPricing(BaseModel):
     reasoning_modes: tuple[str, ...] | None = None
     reasoning_contexts: tuple[str, ...] | None = None
 
-    input_cost_per_token: float | None = None
-    output_cost_per_token: float | None = None
-    output_cost_per_reasoning_token: float | None = None
-    cache_read_input_token_cost: float | None = None
-    input_cost_per_token_cache_hit: float | None = None
-    cache_creation_input_token_cost: float | None = None
-    cache_creation_input_token_cost_above_1hr: float | None = None
-
-    input_cost_per_audio_token: float | None = None
-    output_cost_per_audio_token: float | None = None
-    output_cost_per_image: float | None = None
-    file_search_cost_per_1k_calls: float | None = None
-    file_search_cost_per_gb_per_day: float | None = None
-    vector_store_cost_per_gb_per_day: float | None = None
-    code_interpreter_cost_per_session: float | None = None
-
-    search_context_cost_per_query: SearchContextCost | None = None
-
-    _rates: dict[str, float] = PrivateAttr(default_factory=dict)
-    _tiers: dict[str, list[tuple[int, float]]] = PrivateAttr(default_factory=dict)
+    input_cost_per_token: _Rate | None = None
+    output_cost_per_token: _Rate | None = None
+    cache_read_input_token_cost: _Rate | None = None
+    cache_creation_input_token_cost: _Rate | None = None
+    cache_creation_input_token_cost_above_1hr: _Rate | None = None
+    cache_creation_input_token_cost_above_12hr: _Rate | None = None
 
     @field_validator(
         "max_input_tokens",
@@ -129,52 +100,74 @@ class ModelPricing(BaseModel):
             raise ValueError("Token limits must be nonnegative integer counts or null")
         return value
 
-    @model_validator(mode="before")
-    @classmethod
-    def validate_prices(cls, value: object) -> object:
-        if isinstance(value, dict):
-            for key, rate in value.items():
-                if "cost" in key:
-                    if (
-                        _CONTEXT_TIER_MARKER.search(key)
-                        and not _TOKEN_TIER.fullmatch(key)
-                        # Service-tier and endpoint prices are retained as data;
-                        # they do not override standard calculation rates.
-                        and not _SPECIALIZED_TOKEN_TIER.fullmatch(key)
-                    ):
-                        raise ValueError(
-                            f"Unsupported token-context tier field {key!r}; "
-                            "expected *_above_<integer>[k|m]_tokens "
-                            "with lowercase units"
-                        )
-                    _validate_rate(rate)
-        return value
-
-    @model_validator(mode="after")
-    def index_rates(self) -> Self:
-        for field, value in self.model_dump().items():
-            if "cost" not in field or not isinstance(value, (int, float)):
-                continue
-            self._rates[field] = float(value)
-            match = _TOKEN_TIER.fullmatch(field)
-            if match:
-                base, amount, scale = match.groups()
-                threshold = int(amount) * {"": 1, "k": 1000, "m": 1000000}[scale]
-                self._tiers.setdefault(base, []).append((threshold, float(value)))
-        for tiers in self._tiers.values():
-            tiers.sort(reverse=True)
-        return self
+    def rates(self, input_tokens: int) -> TokenRates | None:
+        """Rates for a whole request with this prompt size, or None if unpriced."""
+        for threshold, rates in self._context_tiers:
+            if input_tokens > threshold:
+                return rates
+        return self._base_rates
 
     @cached_property
-    def _rate_index(
-        self,
-    ) -> tuple[dict[str, float], dict[str, list[tuple[int, float]]]]:
-        return self._rates, self._tiers
+    def _base_rates(self) -> TokenRates | None:
+        input_rate = self.input_cost_per_token
+        output_rate = self.output_cost_per_token
+        if input_rate is None or output_rate is None:
+            return None
+        # Unpublished cache prices fall back to the closest published one.
+        cache_write = _first(self.cache_creation_input_token_cost, input_rate)
+        return TokenRates(
+            input=input_rate,
+            output=output_rate,
+            cache_read=_first(self.cache_read_input_token_cost, input_rate),
+            cache_write=cache_write,
+            cache_write_long=_first(
+                self.cache_creation_input_token_cost_above_1hr,
+                self.cache_creation_input_token_cost_above_12hr,
+                cache_write,
+            ),
+        )
 
-    def rate(self, field: str, input_tokens: int) -> float | None:
-        """Long-context tariffs apply to the whole category above the threshold."""
-        rates, tiers = self._rate_index
-        for threshold, rate in tiers.get(field, ()):
-            if input_tokens > threshold:
-                return rate
-        return rates.get(field)
+    @cached_property
+    def _context_tiers(self) -> list[tuple[int, TokenRates]]:
+        """Long-context rates, highest threshold first."""
+        base = self._base_rates
+        if base is None:
+            return []
+        tiers = []
+        for field in self.model_extra:
+            match = _CONTEXT_TIER.fullmatch(field)
+            if match is None or self._extra_rate(field) is None:
+                continue
+            suffix, amount, unit = match.groups()
+            tiers.append((int(amount) * _UNITS[unit], self._tier_rates(base, suffix)))
+        return sorted(tiers, key=lambda tier: tier[0], reverse=True)
+
+    def _tier_rates(self, base: TokenRates, suffix: str) -> TokenRates:
+        input_rate = self._extra_rate(f"input_cost_per_token{suffix}")
+        # Tiers often omit cache prices; keep their ratio to the input price.
+        scale = input_rate / base.input if base.input else 1.0
+        cache_write = "cache_creation_input_token_cost"
+        return TokenRates(
+            input=input_rate,
+            output=_first(
+                self._extra_rate(f"output_cost_per_token{suffix}"), base.output
+            ),
+            cache_read=_first(
+                self._extra_rate(f"cache_read_input_token_cost{suffix}"),
+                base.cache_read * scale,
+            ),
+            cache_write=_first(
+                self._extra_rate(f"{cache_write}{suffix}"), base.cache_write * scale
+            ),
+            cache_write_long=_first(
+                self._extra_rate(f"{cache_write}_above_1hr{suffix}"),
+                self._extra_rate(f"{cache_write}_above_12hr{suffix}"),
+                base.cache_write_long * scale,
+            ),
+        )
+
+    def _extra_rate(self, field: str) -> float | None:
+        value = self.model_extra.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if math.isfinite(value) and value >= 0 else None
