@@ -1,111 +1,109 @@
-"""Normalize provider token counters without importing provider SDKs."""
+"""Provider-independent token counters."""
 
 from collections.abc import Mapping
+from typing import Self
 
-from .errors import UnsupportedUsageError
-from .views import UsageCostRequest
-
-
-def _as_mapping(usage: object) -> Mapping[str, object]:
-    if isinstance(usage, Mapping):
-        return usage
-    dump = getattr(usage, "model_dump", None)
-    if callable(dump):
-        value = dump()
-        if isinstance(value, Mapping):
-            return value
-    raise TypeError("Usage must be a mapping or an SDK object with model_dump()")
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
 
 
-def _details(usage: Mapping[str, object], key: str) -> Mapping[str, object]:
-    value = usage.get(key)
+def _get(source: object, name: str) -> object:
+    if isinstance(source, Mapping):
+        return source.get(name)
+    return getattr(source, name, None)
+
+
+def _count(source: object, name: str) -> int:
+    value = _get(source, name)
     if value is None:
-        return {}
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{key} must be an object or null")
-    return value
-
-
-def _tokens(usage: Mapping[str, object], key: str, *, required: bool = False) -> int:
-    if required and key not in usage:
-        raise ValueError(f"Usage is missing {key}")
-    value = usage.get(key, 0)
-    if value is None and not required:
         return 0
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{key} must be a nonnegative integer")
+        raise ValueError(f"{name} must be a nonnegative integer")
     return value
 
 
-def from_openai_usage(model: str, usage: object) -> UsageCostRequest:
-    """Accept Responses or Chat Completions usage, preserving inclusive totals."""
-    data = _as_mapping(usage)
-    if data.get("service_tier") not in (None, "default", "standard"):
-        raise UnsupportedUsageError("Only standard service-tier pricing is supported")
-    if "input_tokens" in data:
-        input_key, output_key = "input_tokens", "output_tokens"
-        input_detail_key, output_detail_key = (
-            "input_tokens_details",
-            "output_tokens_details",
-        )
-    elif "prompt_tokens" in data:
-        input_key, output_key = "prompt_tokens", "completion_tokens"
-        input_detail_key, output_detail_key = (
-            "prompt_tokens_details",
-            "completion_tokens_details",
-        )
-    else:
-        raise ValueError("Unrecognized OpenAI usage shape")
+class TokenUsage(BaseModel):
+    """Token counts of one model request, ready to store and to price later.
 
-    input_tokens = _tokens(data, input_key, required=True)
-    output_tokens = _tokens(data, output_key, required=True)
-    if "total_tokens" in data:
-        if _tokens(data, "total_tokens") != input_tokens + output_tokens:
-            raise ValueError("total_tokens does not match input and output totals")
-    input_details = _details(data, input_detail_key)
-    output_details = _details(data, output_detail_key)
-    cached_tokens = _tokens(input_details, "cached_tokens")
-    audio_tokens = _tokens(input_details, "audio_tokens")
-    if cached_tokens and audio_tokens:
-        raise UnsupportedUsageError(
-            "Mixed audio/cache usage needs a text/audio cache split; "
-            "this adapter cannot infer that split"
-        )
-    return UsageCostRequest(
-        model=model,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cached_input_tokens=cached_tokens,
-        audio_input_tokens=audio_tokens,
-        audio_output_tokens=_tokens(output_details, "audio_tokens"),
-        reasoning_tokens=_tokens(output_details, "reasoning_tokens"),
-    )
+    The prompt is split into three disjoint counters. Long-lived cache writes and
+    reasoning are subsets of cache_write_tokens and output_tokens.
+    """
 
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-def from_anthropic_usage(model: str, usage: object) -> UsageCostRequest:
-    """Anthropic reports ordinary input separately from cache reads and writes."""
-    data = _as_mapping(usage)
-    if data.get("service_tier") not in (None, "standard"):
-        raise UnsupportedUsageError("Only standard service-tier pricing is supported")
-    server_tools = _details(data, "server_tool_use")
-    if any(server_tools.values()):
-        raise UnsupportedUsageError(
-            "Server tool billing is not supported by this adapter"
+    uncached_input_tokens: NonNegativeInt = 0
+    cache_read_tokens: NonNegativeInt = 0
+    cache_write_tokens: NonNegativeInt = 0
+    # Anthropic's 1-hour and OpenAI's 12-hour cache lifetime.
+    cache_write_long_tokens: NonNegativeInt = 0
+    output_tokens: NonNegativeInt = 0
+    reasoning_tokens: NonNegativeInt = 0
+
+    @model_validator(mode="after")
+    def _check_subsets(self) -> Self:
+        if self.cache_write_long_tokens > self.cache_write_tokens:
+            raise ValueError("cache_write_long_tokens must not exceed cache writes")
+        if self.reasoning_tokens > self.output_tokens:
+            raise ValueError("reasoning_tokens must not exceed output_tokens")
+        return self
+
+    @property
+    def input_tokens(self) -> int:
+        """The whole prompt, including cache reads and writes."""
+        return (
+            self.uncached_input_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
         )
-    input_tokens = _tokens(data, "input_tokens", required=True)
-    output_tokens = _tokens(data, "output_tokens", required=True)
-    cached = _tokens(data, "cache_read_input_tokens")
-    writes = _tokens(data, "cache_creation_input_tokens")
-    creation = _details(data, "cache_creation")
-    hour_writes = _tokens(creation, "ephemeral_1h_input_tokens")
-    if "ephemeral_5m_input_tokens" in creation:
-        if _tokens(creation, "ephemeral_5m_input_tokens") + hour_writes != writes:
-            raise ValueError("Cache TTL token details do not match total cache writes")
-    return UsageCostRequest(
-        model=model,
-        input_tokens=input_tokens + cached + writes,
-        output_tokens=output_tokens,
-        cached_input_tokens=cached,
-        cache_creation_input_tokens=writes,
-        cache_creation_1h_input_tokens=hour_writes,
-    )
+
+    @classmethod
+    def from_provider(cls, usage: object) -> Self:
+        """Read an OpenAI or Anthropic usage object, given as SDK object or dict."""
+        if _get(usage, "prompt_tokens") is not None:
+            return cls._from_openai(usage, "prompt_tokens", "completion_tokens")
+        if _get(usage, "input_tokens") is None:
+            raise ValueError(
+                "Unrecognized usage; expected an OpenAI or Anthropic usage object. "
+                "Create a TokenUsage for other providers."
+            )
+        if _get(usage, "input_tokens_details") is not None:
+            return cls._from_openai(usage, "input_tokens", "output_tokens")
+        return cls._from_anthropic(usage)
+
+    @classmethod
+    def _from_openai(cls, usage: object, input_name: str, output_name: str) -> Self:
+        # OpenAI's input total already contains cache reads and writes.
+        input_details = _get(usage, f"{input_name}_details")
+        output_details = _get(usage, f"{output_name}_details")
+        cache_read = _count(input_details, "cached_tokens")
+        cache_write = _count(input_details, "cache_write_tokens")
+        ttl_details = _get(input_details, "cache_write_tokens_details")
+        output = _count(usage, output_name)
+        uncached = _count(usage, input_name) - cache_read - cache_write
+        return cls(
+            # Some compatible APIs report cache tokens outside the input total.
+            uncached_input_tokens=max(0, uncached),
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cache_write_long_tokens=min(
+                cache_write, _count(ttl_details, "ttl_12h_tokens")
+            ),
+            output_tokens=output,
+            reasoning_tokens=min(output, _count(output_details, "reasoning_tokens")),
+        )
+
+    @classmethod
+    def _from_anthropic(cls, usage: object) -> Self:
+        cache_write = _count(usage, "cache_creation_input_tokens")
+        ttl_details = _get(usage, "cache_creation")
+        output = _count(usage, "output_tokens")
+        output_details = _get(usage, "output_tokens_details")
+        return cls(
+            uncached_input_tokens=_count(usage, "input_tokens"),
+            cache_read_tokens=_count(usage, "cache_read_input_tokens"),
+            cache_write_tokens=cache_write,
+            cache_write_long_tokens=min(
+                cache_write, _count(ttl_details, "ephemeral_1h_input_tokens")
+            ),
+            output_tokens=output,
+            reasoning_tokens=min(output, _count(output_details, "thinking_tokens")),
+        )
