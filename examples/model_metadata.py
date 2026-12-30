@@ -1,8 +1,8 @@
 """Look up a model's limits and capabilities offline."""
 
-from tokenary import PricingCatalog
+from tokenary import get_model
 
-model = PricingCatalog.bundled().find("gpt-4o")
+model = get_model("gpt-4o")
 
 print(f"Input limit: {model.max_input_tokens}")
 print(f"Output limit: {model.max_output_tokens}")

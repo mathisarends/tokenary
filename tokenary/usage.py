@@ -21,7 +21,7 @@ def _count(source: object, name: str) -> int:
     return value
 
 
-class TokenUsage(BaseModel):
+class Usage(BaseModel):
     """Token counts of one model request, ready to store and to price later.
 
     The prompt is split into three disjoint counters. Long-lived cache writes and
@@ -63,7 +63,7 @@ class TokenUsage(BaseModel):
         if _get(usage, "input_tokens") is None:
             raise ValueError(
                 "Unrecognized usage; expected an OpenAI or Anthropic usage object. "
-                "Create a TokenUsage for other providers."
+                "Create a Usage for other providers."
             )
         if _get(usage, "input_tokens_details") is not None:
             return cls._from_openai(usage, "input_tokens", "output_tokens")

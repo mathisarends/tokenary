@@ -12,9 +12,9 @@ def main() -> None:
 
     usage = {"input_tokens": 1000, "output_tokens": 500}
     cost = tokenary.estimate("gpt-4o", usage)
-    assert cost.source == "list_price"
+    assert cost is not None
     assert cost.total_cost > 0
-    assert tokenary.estimate("unknown", usage).source == "unpriced"
+    assert tokenary.estimate("unknown", usage) is None
     print(f"Installed wheel verified; gpt-4o: ${cost.total_cost}")
 
 

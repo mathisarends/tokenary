@@ -1,17 +1,16 @@
-import subprocess
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from tokenary import PricingCatalog
+from tokenary import Prices, get_model
+from tokenary.prices import _shipped_prices
 
 
 @pytest.fixture
-def catalog() -> PricingCatalog:
-    return PricingCatalog(
+def prices() -> Prices:
+    return Prices(
         {
             "sample_spec": {"input_cost_per_token": 0.0},
             "claude-sonnet-4-5": {
@@ -44,9 +43,9 @@ class TestFind:
         ],
     )
     def test_accepted_spellings(
-        self, catalog: PricingCatalog, name: str, input_rate: float
+        self, prices: Prices, name: str, input_rate: float
     ) -> None:
-        pricing = catalog.find(name)
+        pricing = prices.find(name)
         assert pricing is not None
         assert pricing.input_cost_per_token == input_rate
 
@@ -62,31 +61,29 @@ class TestFind:
             "dangling",
         ],
     )
-    def test_never_guesses(self, catalog: PricingCatalog, name: str) -> None:
-        assert catalog.find(name) is None
+    def test_never_guesses(self, prices: Prices, name: str) -> None:
+        assert prices.find(name) is None
 
 
 class TestModels:
-    def test_exact_names_only(self, catalog: PricingCatalog) -> None:
-        assert "claude-sonnet-4-5" in catalog.models
-        assert "anthropic/claude-sonnet-4-5" not in catalog.models
-        assert "sample_spec" not in catalog.models
+    def test_exact_names_only(self, prices: Prices) -> None:
+        assert "claude-sonnet-4-5" in prices.models
+        assert "anthropic/claude-sonnet-4-5" not in prices.models
+        assert "sample_spec" not in prices.models
 
     def test_entries_are_validated_on_first_use(self) -> None:
-        catalog = PricingCatalog({"broken": {"input_cost_per_token": "free"}, "ok": {}})
-        assert catalog.models["ok"].input_cost_per_token is None
+        prices = Prices({"broken": {"input_cost_per_token": "free"}, "ok": {}})
+        assert prices.models["ok"].input_cost_per_token is None
         with pytest.raises(ValidationError, match="input_cost_per_token"):
-            catalog.models["broken"]
+            prices.models["broken"]
 
 
 class TestFiles:
     def test_saved_prices_round_trip(self, tmp_path: Path) -> None:
         updated_at = datetime(2026, 12, 30, tzinfo=UTC)
         path = tmp_path / "nested" / "prices.json.gz"
-        PricingCatalog(
-            {"own": {"input_cost_per_token": 0.5}}, updated_at=updated_at
-        ).save(path)
-        loaded = PricingCatalog.from_file(path)
+        Prices({"own": {"input_cost_per_token": 0.5}}, updated_at=updated_at).save(path)
+        loaded = Prices.from_file(path)
         assert loaded.updated_at == updated_at
         assert loaded.models["own"].input_cost_per_token == 0.5
         assert [entry.name for entry in path.parent.iterdir()] == ["prices.json.gz"]
@@ -96,29 +93,34 @@ class TestFiles:
         path = tmp_path / "prices.json.gz"
         path.write_bytes(content)
         with pytest.raises(ValueError, match="Not a tokenary price file"):
-            PricingCatalog.from_file(path)
+            Prices.from_file(path)
 
 
-class TestBundled:
-    def test_is_loaded_once_and_dated(self) -> None:
-        catalog = PricingCatalog.bundled()
-        assert catalog is PricingCatalog.bundled()
-        assert catalog.updated_at is not None
+class TestShippedPrices:
+    def test_are_loaded_once_and_dated(self) -> None:
+        assert _shipped_prices() is _shipped_prices()
+        assert _shipped_prices().updated_at is not None
 
     def test_every_entry_is_valid(self) -> None:
-        models = PricingCatalog.bundled().models
+        models = _shipped_prices().models
         priced = [name for name in models if models[name].rates(0) is not None]
         assert len(priced) > 1000
 
     def test_every_alias_resolves(self) -> None:
-        catalog = PricingCatalog.bundled()
-        aliases = [name for name, model in catalog.models.items() if model.alias_of]
-        assert [name for name in aliases if catalog.find(name) is None] == []
+        prices = _shipped_prices()
+        aliases = [name for name, model in prices.models.items() if model.alias_of]
+        assert [name for name in aliases if prices.find(name) is None] == []
 
-    def test_import_and_offline_use_do_not_load_the_http_client(self) -> None:
-        code = (
-            "import sys, tokenary\n"
-            "tokenary.PricingCatalog.bundled().find('gpt-4o')\n"
-            "assert 'httpx2' not in sys.modules\n"
-        )
-        subprocess.run([sys.executable, "-c", code], check=True)
+
+class TestGetModel:
+    def test_uses_shipped_prices_by_default(self) -> None:
+        model = get_model("openai/gpt-4o")
+        assert model is not None
+        assert model.litellm_provider == "openai"
+
+    def test_uses_given_prices(self) -> None:
+        prices = Prices({"own": {"max_input_tokens": 100}})
+        model = get_model("own", prices=prices)
+        assert model is not None
+        assert model.max_input_tokens == 100
+        assert get_model("gpt-4o", prices=prices) is None

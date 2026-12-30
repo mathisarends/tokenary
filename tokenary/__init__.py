@@ -1,12 +1,15 @@
-from .catalog import PricingCatalog
-from .cost import CostEstimate, estimate
+from .cost import Cost, estimate
+from .fetch import fetch_prices
+from .prices import Prices, get_model
 from .pricing import ModelPricing
-from .usage import TokenUsage
+from .usage import Usage
 
 __all__ = [
-    "CostEstimate",
+    "Cost",
     "ModelPricing",
-    "PricingCatalog",
-    "TokenUsage",
+    "Prices",
+    "Usage",
     "estimate",
+    "fetch_prices",
+    "get_model",
 ]

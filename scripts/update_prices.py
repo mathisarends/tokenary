@@ -1,12 +1,11 @@
-"""Replace the bundled prices with the current LiteLLM catalog."""
+"""Replace the shipped prices with the current LiteLLM price list."""
 
 import asyncio
 from pathlib import Path
 
-from tokenary import ModelPricing, PricingCatalog
-from tokenary.live import download_catalog
+from tokenary import ModelPricing, Prices, fetch_prices
 
-BUNDLE = Path(__file__).parents[1] / "tokenary/data/prices.json.gz"
+SHIPPED = Path(__file__).parents[1] / "tokenary/data/prices.json.gz"
 
 
 def describe(pricing: ModelPricing) -> str:
@@ -17,9 +16,9 @@ def describe(pricing: ModelPricing) -> str:
 
 
 def main() -> None:
-    old = PricingCatalog.from_file(BUNDLE).models if BUNDLE.exists() else {}
-    catalog = asyncio.run(download_catalog())
-    new = catalog.models
+    old = Prices.from_file(SHIPPED).models if SHIPPED.exists() else {}
+    prices = asyncio.run(fetch_prices())
+    new = prices.models
     for name in sorted(old.keys() & new.keys()):
         before, after = describe(old[name]), describe(new[name])
         if before != after:
@@ -28,7 +27,7 @@ def main() -> None:
         f"{len(new)} models, {len(new.keys() - old.keys())} added, "
         f"{len(old.keys() - new.keys())} removed"
     )
-    catalog.save(BUNDLE)
+    prices.save(SHIPPED)
 
 
 if __name__ == "__main__":
