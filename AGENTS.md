@@ -7,28 +7,29 @@ Tokenary is a Python 3.13+ library that estimates LLM token costs. Start with
 
 | Path | Responsibility |
 | --- | --- |
-| `tokenary/usage.py` | `TokenUsage` and recognition of provider usage objects |
-| `tokenary/cost.py` | `estimate()` and `CostEstimate` |
+| `tokenary/usage.py` | `Usage` and recognition of provider usage objects |
+| `tokenary/cost.py` | `estimate()` and `Cost` |
 | `tokenary/pricing.py` | Rates, context tiers and metadata of one model |
-| `tokenary/catalog.py` | Catalogs, model name lookup and price files |
-| `tokenary/live.py` | Opt-in download, memory and disk cache, fallback |
-| `tokenary/data/prices.json.gz` | Bundled prices, written by `scripts/update_prices.py` |
+| `tokenary/prices.py` | `Prices`, name lookup, price files and `get_model()` |
+| `tokenary/fetch.py` | `fetch_prices()`, a plain download |
+| `tokenary/data/prices.json.gz` | Shipped prices, written by `scripts/update_prices.py` |
 
 ## Contracts to preserve
 
 - Scope is token costs. Tool fees, media, storage, usage storage and log parsing
   belong elsewhere.
-- `estimate()` performs no network I/O and never raises for a missing price; it
-  returns `source="unpriced"`. Unrecognized or negative usage does raise.
+- `estimate()` performs no network I/O. An unknown price gives `None`, never zero
+  and never an exception. Unrecognized or negative usage does raise.
 - `uncached_input_tokens`, `cache_read_tokens` and `cache_write_tokens` are disjoint.
   `cache_write_long_tokens` and `reasoning_tokens` are subsets, never billed twice.
 - Context thresholds are strict (`input_tokens > threshold`), use the whole prompt
   including cache, and apply to the whole request.
 - Name lookup never guesses a price across vendors.
-- Live refresh is explicit and asynchronous. A failed refresh warns and falls back
-  to the newest cached or bundled prices.
-- Do not hand-edit the bundled prices; see
-  [development](docs/development.md#update-the-bundled-prices).
+- `fetch_prices()` is explicit, asynchronous and raises on failure. Caching, refresh
+  intervals and fallbacks belong to the app. The shipped prices are the default and
+  an internal detail, not part of the public API.
+- Prices are data. Do not generate code from them or hand-edit the shipped file; see
+  [development](docs/development.md#update-the-shipped-prices).
 
 ## Verification and delivery
 
@@ -42,7 +43,7 @@ uv run ruff format --check .
 uv build --wheel
 ```
 
-After catalog or public API changes, also run the examples and the isolated wheel
+After price data or public API changes, also run the examples and the isolated wheel
 smoke test. Keep tests offline and independent of current upstream prices. Report
 checks actually performed.
 

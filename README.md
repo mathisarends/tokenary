@@ -6,7 +6,7 @@
 
 Estimate LLM token costs in Python. Pass an OpenAI or Anthropic usage object
 to get a USD breakdown for input, cache reads, cache writes and output.
-tokenary bundles [LiteLLM's list prices](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
+tokenary ships with [LiteLLM's list prices](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
 so you can price requests offline.
 
 ## Quickstart
@@ -51,15 +51,15 @@ Embeddings or Anthropic Messages. Dictionaries work too.
 ```python
 cost = estimate(response.model, response.usage)
 
-if cost.source == "unpriced":
-    print(f"No price for {cost.model}")
+if cost is None:
+    print(f"No price for {response.model}")
 else:
     print(f"{cost.model}  ${cost.total_cost:.5f}")
 ```
 
-A missing price gives you zero for every cost, so check `source` before
-counting a request as free. Negative counts and unrecognized usage raise
-`ValueError`.
+A missing price gives you `None` rather than zero, so an unknown model never
+looks free. Report those requests separately instead of adding them to a sum.
+Negative counts and unrecognized usage raise `ValueError`.
 
 Model lookup ignores case, follows LiteLLM aliases and accepts names like
 `anthropic/claude-sonnet-4-5[1m]`. tokenary never substitutes another
@@ -72,17 +72,18 @@ exceeds a model's long-context threshold, the higher tier applies to the
 whole request.
 
 ```python
-from tokenary import TokenUsage, estimate
+from tokenary import Usage, estimate
 
-usage = TokenUsage.from_provider(response.usage)
+usage = Usage.from_provider(response.usage)
 row = {"model": response.model, "usage": usage.model_dump()}
 
 # Later, when you build a report
-cost = estimate(row["model"], TokenUsage(**row["usage"]))
+cost = estimate(row["model"], Usage(**row["usage"]))
 ```
 
-Save `cost.total_cost` alongside the counts if the original estimate should
-stay fixed. See [the usage report example](https://github.com/mathisarends/tokenary/blob/main/examples/track_usage.py)
+Add the time of the request to group costs by day. Save `cost.total_cost`
+alongside the counts if the original estimate should stay fixed. See
+[the usage report example](https://github.com/mathisarends/tokenary/blob/main/examples/track_usage.py)
 for a total across models.
 
 ## Price a custom model
@@ -92,17 +93,17 @@ cache writes. Try the same request at $1 per million input tokens and
 $5 per million output tokens.
 
 ```python
-from tokenary import PricingCatalog, TokenUsage, estimate
+from tokenary import Prices, Usage, estimate
 
-usage = TokenUsage(
+usage = Usage(
     uncached_input_tokens=904,
     cache_read_tokens=4096,
     output_tokens=700,
 )
-catalog = PricingCatalog(
+prices = Prices(
     {"my-model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6}}
 )
-cost = estimate("my-model", usage, catalog=catalog)
+cost = estimate("my-model", usage, prices=prices)
 print(f"${cost.total_cost:.5f}")  # $0.00850
 ```
 
@@ -116,27 +117,71 @@ Include long-lived writes in `cache_write_tokens` and reasoning in
 
 ## Refresh or pin prices
 
-`estimate()` always runs offline. To pick up price changes between releases,
-ask for a fresh catalog inside an async function.
+`estimate()` always runs offline with the prices of your installed version.
+Updating the package is enough for many apps. To pick up price changes between
+releases, download the current list inside an async function.
 
 ```python
-from tokenary import PricingCatalog, estimate
+from tokenary import estimate, fetch_prices
 
-catalog = await PricingCatalog.live()
-cost = estimate(response.model, response.usage, catalog=catalog)
+prices = await fetch_prices()
+cost = estimate(response.model, response.usage, prices=prices)
 ```
 
-`live()` reuses prices in memory and on disk for 24 hours by default.
-Set `max_age` to a `datetime.timedelta` to change that interval. If a download
-fails, tokenary warns, uses the newest cached or bundled prices and waits a
-minute before the next attempt. Check `catalog.updated_at` for the timestamp.
+Every call downloads the full list and raises if that fails. tokenary
+doesn't cache the result, because the right place depends on your app.
 
-To reproduce a report, save the catalog and load it again next time.
+In a script or local app, keep a file and refresh it once a day.
 
 ```python
-catalog.save("prices.json.gz")
-pinned = PricingCatalog.from_file("prices.json.gz")
-cost = estimate(response.model, response.usage, catalog=pinned)
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from tokenary import Prices, fetch_prices
+
+
+async def daily_prices(path: Path) -> Prices:
+    if path.exists():
+        prices = Prices.from_file(path)
+        if datetime.now(UTC) - prices.updated_at < timedelta(days=1):
+            return prices
+    prices = await fetch_prices()
+    prices.save(path)
+    return prices
+```
+
+On a server, keep prices in memory and refresh them in a background task,
+never while handling a request.
+
+```python
+import asyncio
+import logging
+
+from tokenary import Prices, fetch_prices
+
+prices: Prices | None = None  # None uses the prices of the installed version
+
+
+async def refresh_prices() -> None:
+    global prices
+    while True:
+        try:
+            prices = await fetch_prices()
+        except Exception:
+            logging.exception("Price refresh failed; keeping the previous prices")
+        await asyncio.sleep(24 * 60 * 60)
+```
+
+Start the task with your app and pass `prices=prices` to `estimate()`. Every
+instance can refresh on its own. Share a saved file only if all of them must
+use identical prices.
+
+To reproduce a report, save the prices and load them again next time.
+
+```python
+prices.save("prices.json.gz")
+pinned = Prices.from_file("prices.json.gz")
+cost = estimate(response.model, response.usage, prices=pinned)
 ```
 
 ## What the estimate covers

@@ -1,19 +1,20 @@
 # Model limits and capabilities
 
-Catalog entries carry optional LiteLLM metadata next to the prices:
+LiteLLM's price list also describes the models:
 
 ```python
-from tokenary import PricingCatalog
+from tokenary import get_model
 
-model = PricingCatalog.bundled().find("gpt-4o")
+model = get_model("gpt-4o")
 print(model.max_input_tokens)
 print(model.supports_function_calling)
 print(model.supports_prompt_caching)
 ```
 
-`find()` accepts the same spellings as `estimate()` and returns `None` for unknown
-models. `catalog.models` maps exact names to entries, for example to list all models.
-Catalogs from `PricingCatalog.live()` contain current metadata.
+`get_model()` accepts the same spellings as `estimate()` and returns `None` for
+unknown models. It also uses the shipped data unless you pass `prices=`, for example
+from `fetch_prices()`. To list every model, iterate over `prices.models`, a mapping
+from exact names to entries.
 
 ## Available metadata
 

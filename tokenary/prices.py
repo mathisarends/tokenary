@@ -5,7 +5,7 @@ import json
 import os
 import zlib
 from collections.abc import Iterator, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import cache, cached_property
 from importlib.resources import files
 from pathlib import Path
@@ -44,8 +44,8 @@ class _LazyPricings(Mapping[str, ModelPricing]):
         return len(self._raw)
 
 
-class PricingCatalog:
-    """Prices in LiteLLM's format: model name to a dict of price fields.
+class Prices:
+    """A price list in LiteLLM's format: model name to a dict of price fields.
 
     `models` looks up exact names; `find` also accepts the spellings that
     providers and tools report.
@@ -66,30 +66,12 @@ class PricingCatalog:
         self.updated_at = updated_at
 
     @classmethod
-    @cache
-    def bundled(cls) -> Self:
-        """The offline prices shipped with this version."""
-        resource = files("tokenary").joinpath("data/prices.json.gz")
-        return cls._decode(resource.read_bytes())
-
-    @classmethod
-    async def live(cls, *, max_age: timedelta = timedelta(hours=24)) -> Self:
-        """Current upstream prices, downloaded at most once per max_age.
-
-        Cheap to await per request: the result is kept in memory and on disk.
-        If a refresh fails, warns and returns the newest prices available offline.
-        """
-        from .live import load_live_catalog
-
-        return await load_live_catalog(max_age)
-
-    @classmethod
     def from_file(cls, path: str | Path) -> Self:
         """Load prices written by save()."""
         return cls._decode(Path(path).read_bytes())
 
     def save(self, path: str | Path) -> None:
-        """Pin these prices to a file, replacing it atomically."""
+        """Write a compact price file, replacing an existing one atomically."""
         payload = {
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "models": self._raw,
@@ -158,3 +140,17 @@ class PricingCatalog:
     @cached_property
     def _names(self) -> dict[str, str]:
         return {name.lower(): name for name in self._raw}
+
+
+@cache
+def _shipped_prices() -> Prices:
+    resource = files("tokenary").joinpath("data/prices.json.gz")
+    return Prices._decode(resource.read_bytes())
+
+
+def get_model(model: str, *, prices: Prices | None = None) -> ModelPricing | None:
+    """Rates, limits and capabilities of a model, or None if it is unknown.
+
+    Uses the prices shipped with this version unless others are given.
+    """
+    return (_shipped_prices() if prices is None else prices).find(model)

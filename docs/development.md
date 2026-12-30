@@ -15,12 +15,12 @@ then tests the built wheel in an isolated environment:
 uv run --isolated --no-project --with dist/tokenary-0.3.0-py3-none-any.whl python -I scripts/smoke_installed.py
 ```
 
-## Update the bundled prices
+## Update the shipped prices
 
 ```bash
 uv run python scripts/update_prices.py
 ```
 
-This downloads the current LiteLLM catalog, prints every changed input or output
+This downloads the current LiteLLM price list, prints every changed input or output
 price and replaces `tokenary/data/prices.json.gz`. Review the output, run the tests
 and commit the file. Only fields that `ModelPricing` uses are kept.
