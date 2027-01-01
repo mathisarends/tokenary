@@ -14,7 +14,8 @@ print(model.supports_prompt_caching)
 `get_model()` accepts the same spellings as `estimate()` and returns `None` for
 unknown models. It also uses the shipped data unless you pass `prices=`, for example
 from `fetch_prices()`. To list every model, iterate over `prices.models`, a mapping
-from exact names to entries.
+from exact names to entries. `model.rates(input_tokens)` returns the USD rates per
+token for a prompt of that size, or `None` without a price.
 
 ## Available metadata
 

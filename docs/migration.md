@@ -45,6 +45,6 @@ Usage(
 )
 ```
 
-Tokenary no longer refreshes or caches prices itself. The README has short recipes
-for [local apps and servers](../README.md#refresh-or-pin-prices). Price files and caches
-written by 0.2 cannot be read.
+Tokenary no longer refreshes or caches prices itself. There are short recipes
+for [local apps and servers](refresh-prices.md). Price files and caches written by 0.2
+cannot be read.

@@ -1,6 +1,6 @@
 # 🧾 tokenary
 
-[![CI](https://github.com/mathisarends/tokenary/actions/workflows/ci.yaml/badge.svg)](https://github.com/mathisarends/tokenary/actions/workflows/ci.yaml)
+[![CI](https://github.com/mathisarends/tokenary/actions/workflows/ci.yml/badge.svg)](https://github.com/mathisarends/tokenary/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.13%2B-blue)
 [![PyPI](https://img.shields.io/pypi/v/tokenary)](https://pypi.org/project/tokenary/)
 
@@ -11,13 +11,13 @@ so you can price requests offline.
 
 ## Quickstart
 
-You'll need Python 3.13+ and Git. The examples use the 0.3 API on `main`.
+Requires Python 3.13+ and Git. The examples use the 0.3 API on `main`.
 
 ```bash
 pip install git+https://github.com/mathisarends/tokenary.git@main
 ```
 
-Try it without an API key. Of the 5,000 prompt tokens in this Chat Completions
+No API key needed. Of the 5,000 prompt tokens in this Chat Completions
 response, 4,096 came from the cache.
 
 ```python
@@ -58,7 +58,7 @@ else:
 ```
 
 A missing price gives you `None` rather than zero, so an unknown model never
-looks free. Report those requests separately instead of adding them to a sum.
+looks free. Report those requests separately.
 Negative counts and unrecognized usage raise `ValueError`.
 
 Model lookup ignores case, follows LiteLLM aliases and accepts names like
@@ -78,18 +78,17 @@ usage = Usage.from_provider(response.usage)
 row = {"model": response.model, "usage": usage.model_dump()}
 
 # Later, when you build a report
-cost = estimate(row["model"], Usage(**row["usage"]))
+cost = estimate(row["model"], Usage.model_validate(row["usage"]))
 ```
 
-Add the time of the request to group costs by day. Save `cost.total_cost`
-alongside the counts if the original estimate should stay fixed. See
+Save `cost.total_cost` too if the estimate should stay fixed. See
 [the usage report example](https://github.com/mathisarends/tokenary/blob/main/examples/track_usage.py)
 for a total across models.
 
 ## Price a custom model
 
 For other providers, split the prompt into uncached input, cache reads and
-cache writes. Try the same request at $1 per million input tokens and
+cache writes. This prices the same request at $1 per million input and
 $5 per million output tokens.
 
 ```python
@@ -117,9 +116,9 @@ Include long-lived writes in `cache_write_tokens` and reasoning in
 
 ## Refresh or pin prices
 
-`estimate()` always runs offline with the prices of your installed version.
-Updating the package is enough for many apps. To pick up price changes between
-releases, download the current list inside an async function.
+`estimate()` always runs offline with the prices of your installed version. To
+pick up price changes between releases, download the current list inside an async
+function.
 
 ```python
 from tokenary import estimate, fetch_prices
@@ -128,61 +127,9 @@ prices = await fetch_prices()
 cost = estimate(response.model, response.usage, prices=prices)
 ```
 
-Every call downloads the full list and raises if that fails. tokenary
-doesn't cache the result, because the right place depends on your app.
-
-In a script or local app, keep a file and refresh it once a day.
-
-```python
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
-
-from tokenary import Prices, fetch_prices
-
-
-async def daily_prices(path: Path) -> Prices:
-    if path.exists():
-        prices = Prices.from_file(path)
-        if datetime.now(UTC) - prices.updated_at < timedelta(days=1):
-            return prices
-    prices = await fetch_prices()
-    prices.save(path)
-    return prices
-```
-
-On a server, keep prices in memory and refresh them in a background task,
-never while handling a request.
-
-```python
-import asyncio
-import logging
-
-from tokenary import Prices, fetch_prices
-
-prices: Prices | None = None  # None uses the prices of the installed version
-
-
-async def refresh_prices() -> None:
-    global prices
-    while True:
-        try:
-            prices = await fetch_prices()
-        except Exception:
-            logging.exception("Price refresh failed; keeping the previous prices")
-        await asyncio.sleep(24 * 60 * 60)
-```
-
-Start the task with your app and pass `prices=prices` to `estimate()`. Every
-instance can refresh on its own. Share a saved file only if all of them must
-use identical prices.
-
-To reproduce a report, save the prices and load them again next time.
-
-```python
-prices.save("prices.json.gz")
-pinned = Prices.from_file("prices.json.gz")
-cost = estimate(response.model, response.usage, prices=pinned)
-```
+Every call downloads the full list, so keep the result in your app.
+[These recipes](https://github.com/mathisarends/tokenary/blob/main/docs/refresh-prices.md)
+refresh it daily or in the background of a server, or pin it to reproduce a report.
 
 ## What the estimate covers
 
