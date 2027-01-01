@@ -1,15 +1,7 @@
-"""Provider-independent token counters."""
-
 from collections.abc import Mapping
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
-
-
-def _get(source: object, name: str) -> object:
-    if isinstance(source, Mapping):
-        return source.get(name)
-    return getattr(source, name, None)
 
 
 def _count(source: object, name: str) -> int:
@@ -19,6 +11,12 @@ def _count(source: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer")
     return value
+
+
+def _get(source: object, name: str) -> object:
+    if isinstance(source, Mapping):
+        return source.get(name)
+    return getattr(source, name, None)
 
 
 class Usage(BaseModel):
@@ -33,7 +31,6 @@ class Usage(BaseModel):
     uncached_input_tokens: NonNegativeInt = 0
     cache_read_tokens: NonNegativeInt = 0
     cache_write_tokens: NonNegativeInt = 0
-    # Anthropic's 1-hour and OpenAI's 12-hour cache lifetime.
     cache_write_long_tokens: NonNegativeInt = 0
     output_tokens: NonNegativeInt = 0
     reasoning_tokens: NonNegativeInt = 0
@@ -48,7 +45,6 @@ class Usage(BaseModel):
 
     @property
     def input_tokens(self) -> int:
-        """The whole prompt, including cache reads and writes."""
         return (
             self.uncached_input_tokens
             + self.cache_read_tokens
@@ -57,7 +53,6 @@ class Usage(BaseModel):
 
     @classmethod
     def from_provider(cls, usage: object) -> Self:
-        """Read an OpenAI or Anthropic usage object, given as SDK object or dict."""
         if _get(usage, "prompt_tokens") is not None:
             return cls._from_openai(usage, "prompt_tokens", "completion_tokens")
         if _get(usage, "input_tokens") is None:
@@ -71,16 +66,15 @@ class Usage(BaseModel):
 
     @classmethod
     def _from_openai(cls, usage: object, input_name: str, output_name: str) -> Self:
-        # OpenAI's input total already contains cache reads and writes.
         input_details = _get(usage, f"{input_name}_details")
         output_details = _get(usage, f"{output_name}_details")
         cache_read = _count(input_details, "cached_tokens")
         cache_write = _count(input_details, "cache_write_tokens")
         ttl_details = _get(input_details, "cache_write_tokens_details")
         output = _count(usage, output_name)
-        uncached = _count(usage, input_name) - cache_read - cache_write
+        input_including_cache = _count(usage, input_name)
+        uncached = input_including_cache - cache_read - cache_write
         return cls(
-            # Some compatible APIs report cache tokens outside the input total.
             uncached_input_tokens=max(0, uncached),
             cache_read_tokens=cache_read,
             cache_write_tokens=cache_write,

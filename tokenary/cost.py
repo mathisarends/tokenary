@@ -1,5 +1,3 @@
-"""Estimate what token usage costs at API list prices."""
-
 import math
 
 from pydantic import BaseModel, ConfigDict, computed_field
@@ -33,11 +31,6 @@ class Cost(BaseModel):
 
 
 def estimate(model: str, usage: object, *, prices: Prices | None = None) -> Cost | None:
-    """Price a Usage or a provider's usage object; None if the price is unknown.
-
-    Uses the prices shipped with this version unless others are given. Never
-    accesses the network.
-    """
     if not isinstance(usage, Usage):
         usage = Usage.from_provider(usage)
     pricing = get_model(model, prices=prices)

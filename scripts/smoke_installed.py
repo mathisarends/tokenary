@@ -1,11 +1,9 @@
-"""Verify an installed wheel in isolation, without provider SDKs."""
-
 import importlib.util
 
 import tokenary
 
 
-def main() -> None:
+def _main() -> None:
     assert "site-packages" in tokenary.__file__, tokenary.__file__
     assert importlib.util.find_spec("openai") is None
     assert importlib.util.find_spec("anthropic") is None
@@ -19,4 +17,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    _main()

@@ -24,3 +24,18 @@ repos:
     hooks:
       - id: pyupgrade
         args: [--py39-plus]
+
+  - repo: local
+    hooks:
+      - id: smelt-style
+        name: Smelt House Style copy
+        entry: uv run --locked smelt style sync --check --active
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: smelt
+        name: Smelt
+        entry: uv run --locked smelt check
+        language: system
+        pass_filenames: false
+        always_run: true

@@ -122,7 +122,15 @@ class TestAnthropicUsage:
 
 
 class TestInvalidUsage:
-    @pytest.mark.parametrize("usage", [None, {}, 42, {"totalTokenCount": 3}])
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            None,
+            42,
+            pytest.param({}, id="empty"),
+            pytest.param({"totalTokenCount": 3}, id="other_provider"),
+        ],
+    )
     def test_unknown_shape(self, usage: object) -> None:
         with pytest.raises(ValueError, match="Unrecognized usage"):
             Usage.from_provider(usage)

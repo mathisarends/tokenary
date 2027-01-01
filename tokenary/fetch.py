@@ -1,5 +1,3 @@
-"""Download the current price list from LiteLLM."""
-
 import asyncio
 import json
 import re
@@ -13,7 +11,6 @@ from .pricing import ModelPricing
 _PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 _TIMEOUT_SECONDS = 10
 
-# Everything ModelPricing reads; other prices (images, audio, ...) are left out.
 _CONTEXT_TIER_FIELD = re.compile(
     r"(input_cost_per_token|output_cost_per_token|cache_read_input_token_cost"
     r"|cache_creation_input_token_cost(_above_(1|12)hr)?)_above_\d+[km]?_tokens"
@@ -21,15 +18,8 @@ _CONTEXT_TIER_FIELD = re.compile(
 
 
 async def fetch_prices() -> Prices:
-    """Download the current prices. Every call downloads; cache the result yourself.
-
-    Raises httpx2.HTTPError if the download fails and ValueError if the response
-    is not a price list.
-    """
-    # Offline use should not pay for importing an HTTP client.
     import httpx2
 
-    # Creating a client loads TLS certificates from disk.
     client = await asyncio.to_thread(httpx2.AsyncClient)
     async with client:
         response = await client.get(
@@ -54,7 +44,7 @@ def _parse(content: bytes) -> Prices:
         try:
             ModelPricing.model_validate(entry)
         except ValidationError:
-            continue  # One broken upstream entry must not block all others.
+            continue
         prices[name] = entry
     if not any("input_cost_per_token" in entry for entry in prices.values()):
         raise ValueError("Upstream response contains no token prices")

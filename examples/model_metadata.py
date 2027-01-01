@@ -1,5 +1,3 @@
-"""Look up a model's limits and capabilities offline."""
-
 from tokenary import get_model
 
 model = get_model("gpt-4o")

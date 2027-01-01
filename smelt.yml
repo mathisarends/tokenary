@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathisarends/smelt/v0.43.0/docs/schema/smelt.schema.json
+version: 6
+extends: [.smelt/style.yml]
+
+project:
+  root_packages: [tokenary, scripts, examples]
+  source_roots: [.]
+  test_roots: [tests]
+
+tests:
+  layout: mirror
+
+docs:
+  allow: [README.md, AGENTS.md, "docs/*.md"]
+  prose_budgets: {README.md: 400, AGENTS.md: 150, "docs/*.md": 500}
+
+rules:
+  api/misplaced-dunder-all: on
+  complexity/inline-constructor-receiver: on
+  docs/excess-instruction-words: {max: 250}
+  # Pydantic publishes these docstrings as descriptions in the JSON schema.
+  layout/forbidden-docstring: {readers: [pydantic.BaseModel]}
+  modeling/duplicate-str-enum: on
+  visibility/foreign-private-access: on
