@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+import tokenary
 from tokenary import Prices, get_model
-from tokenary.prices import _shipped_prices
 
 
 @pytest.fixture
@@ -35,7 +35,9 @@ class TestFind:
         [
             ("claude-sonnet-4-5", 3.0),
             (" Claude-Sonnet-4-5 ", 3.0),
-            ("claude-sonnet-4-5[1m]", 3.0),
+            pytest.param(
+                "claude-sonnet-4-5[1m]", 3.0, id="claude_code_context_variant"
+            ),
             ("anthropic/claude-sonnet-4-5", 3.0),
             ("claude-latest", 3.0),
             ("mistral-large", 2.0),
@@ -56,7 +58,9 @@ class TestFind:
             "unknown",
             "sample_spec",
             "other-model",
-            "reseller/claude-sonnet-4-5",
+            pytest.param(
+                "reseller/claude-sonnet-4-5", id="reseller_may_charge_another_price"
+            ),
             "loop-a",
             "dangling",
         ],
@@ -97,19 +101,24 @@ class TestFiles:
 
 
 class TestShippedPrices:
-    def test_are_loaded_once_and_dated(self) -> None:
-        assert _shipped_prices() is _shipped_prices()
-        assert _shipped_prices().updated_at is not None
+    @pytest.fixture(scope="class")
+    def shipped(self) -> Prices:
+        return Prices.from_file(Path(tokenary.__file__).parent / "data/prices.json.gz")
 
-    def test_every_entry_is_valid(self) -> None:
-        models = _shipped_prices().models
+    def test_are_loaded_once(self) -> None:
+        assert get_model("gpt-4o") is get_model("gpt-4o")
+
+    def test_are_dated(self, shipped: Prices) -> None:
+        assert shipped.updated_at is not None
+
+    def test_every_entry_is_valid(self, shipped: Prices) -> None:
+        models = shipped.models
         priced = [name for name in models if models[name].rates(0) is not None]
         assert len(priced) > 1000
 
-    def test_every_alias_resolves(self) -> None:
-        prices = _shipped_prices()
-        aliases = [name for name, model in prices.models.items() if model.alias_of]
-        assert [name for name in aliases if prices.find(name) is None] == []
+    def test_every_alias_resolves(self, shipped: Prices) -> None:
+        aliases = [name for name, model in shipped.models.items() if model.alias_of]
+        assert [name for name in aliases if shipped.find(name) is None] == []
 
 
 class TestGetModel:

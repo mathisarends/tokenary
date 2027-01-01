@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 
 import httpx2
@@ -29,6 +30,7 @@ class Upstream:
         self.status = 200
         self.content = json.dumps(PRICE_LIST)
         self.error: Exception | None = None
+        self.client_thread: threading.Thread | None = None
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
         self.calls += 1
@@ -46,11 +48,12 @@ def anyio_backend() -> str:
 def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
     upstream = Upstream()
     client = httpx2.AsyncClient
-    monkeypatch.setattr(
-        httpx2,
-        "AsyncClient",
-        lambda: client(transport=httpx2.MockTransport(upstream.handle)),
-    )
+
+    def create_client() -> httpx2.AsyncClient:
+        upstream.client_thread = threading.current_thread()
+        return client(transport=httpx2.MockTransport(upstream.handle))
+
+    monkeypatch.setattr(httpx2, "AsyncClient", create_client)
     return upstream
 
 
@@ -71,6 +74,7 @@ class TestFetchPrices:
     async def test_is_dated_with_the_download_time(self, upstream: Upstream) -> None:
         prices = await fetch_prices()
         assert prices.updated_at is not None
+        # smelt: ignore[tests/nondeterministic-data] -- fetch_prices has a real clock
         assert datetime.now(UTC) - prices.updated_at < timedelta(minutes=1)
 
     async def test_result_prices_an_estimate(self, upstream: Upstream) -> None:
@@ -78,6 +82,13 @@ class TestFetchPrices:
         cost = estimate("new-model", usage, prices=await fetch_prices())
         assert cost is not None
         assert cost.total_cost == 5.0
+
+    async def test_certificates_are_not_loaded_on_the_event_loop_thread(
+        self, upstream: Upstream
+    ) -> None:
+        await fetch_prices()
+        assert upstream.client_thread is not None
+        assert upstream.client_thread is not threading.current_thread()
 
     async def test_every_call_downloads(self, upstream: Upstream) -> None:
         await fetch_prices()
@@ -119,4 +130,4 @@ def test_offline_use_does_not_import_the_http_client() -> None:
         "tokenary.estimate('gpt-4o', {'input_tokens': 1, 'output_tokens': 1})\n"
         "assert 'httpx2' not in sys.modules\n"
     )
-    subprocess.run([sys.executable, "-c", code], check=True)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

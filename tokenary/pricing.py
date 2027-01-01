@@ -1,5 +1,3 @@
-"""Token rates and metadata of one model, in LiteLLM's field names."""
-
 import math
 import re
 from dataclasses import dataclass
@@ -17,8 +15,6 @@ _UNITS = {"": 1, "k": 1_000, "m": 1_000_000}
 
 @dataclass(frozen=True, slots=True)
 class TokenRates:
-    """USD per token."""
-
     input: float
     output: float
     cache_read: float
@@ -26,7 +22,7 @@ class TokenRates:
     cache_write_long: float
 
 
-def _first(*rates: float | None) -> float | None:
+def _first_published(*rates: float | None) -> float | None:
     return next((rate for rate in rates if rate is not None), None)
 
 
@@ -41,7 +37,6 @@ class ModelPricing(BaseModel):
 
     max_input_tokens: _TokenLimit | None = None
     max_output_tokens: _TokenLimit | None = None
-    # LiteLLM's legacy field has model-dependent meaning; never infer other limits.
     max_tokens: _TokenLimit | None = None
     prompt_cache_min_tokens: _TokenLimit | None = None
 
@@ -92,8 +87,6 @@ class ModelPricing(BaseModel):
     )
     @classmethod
     def validate_token_limit(cls, value: object) -> object:
-        # Upstream sometimes represents integer counts as integral floats.
-        # Pydantic rejects fractions/nonfinite values; exclude bools and strings too.
         if value is not None and (
             isinstance(value, bool) or not isinstance(value, (int, float))
         ):
@@ -101,7 +94,6 @@ class ModelPricing(BaseModel):
         return value
 
     def rates(self, input_tokens: int) -> TokenRates | None:
-        """Rates for a whole request with this prompt size, or None if unpriced."""
         for threshold, rates in self._context_tiers:
             if input_tokens > threshold:
                 return rates
@@ -113,14 +105,13 @@ class ModelPricing(BaseModel):
         output_rate = self.output_cost_per_token
         if input_rate is None or output_rate is None:
             return None
-        # Unpublished cache prices fall back to the closest published one.
-        cache_write = _first(self.cache_creation_input_token_cost, input_rate)
+        cache_write = _first_published(self.cache_creation_input_token_cost, input_rate)
         return TokenRates(
             input=input_rate,
             output=output_rate,
-            cache_read=_first(self.cache_read_input_token_cost, input_rate),
+            cache_read=_first_published(self.cache_read_input_token_cost, input_rate),
             cache_write=cache_write,
-            cache_write_long=_first(
+            cache_write_long=_first_published(
                 self.cache_creation_input_token_cost_above_1hr,
                 self.cache_creation_input_token_cost_above_12hr,
                 cache_write,
@@ -129,7 +120,6 @@ class ModelPricing(BaseModel):
 
     @cached_property
     def _context_tiers(self) -> list[tuple[int, TokenRates]]:
-        """Long-context rates, highest threshold first."""
         base = self._base_rates
         if base is None:
             return []
@@ -144,25 +134,25 @@ class ModelPricing(BaseModel):
 
     def _tier_rates(self, base: TokenRates, suffix: str) -> TokenRates:
         input_rate = self._extra_rate(f"input_cost_per_token{suffix}")
-        # Tiers often omit cache prices; keep their ratio to the input price.
-        scale = input_rate / base.input if base.input else 1.0
+        input_price_ratio = input_rate / base.input if base.input else 1.0
         cache_write = "cache_creation_input_token_cost"
         return TokenRates(
             input=input_rate,
-            output=_first(
+            output=_first_published(
                 self._extra_rate(f"output_cost_per_token{suffix}"), base.output
             ),
-            cache_read=_first(
+            cache_read=_first_published(
                 self._extra_rate(f"cache_read_input_token_cost{suffix}"),
-                base.cache_read * scale,
+                base.cache_read * input_price_ratio,
             ),
-            cache_write=_first(
-                self._extra_rate(f"{cache_write}{suffix}"), base.cache_write * scale
+            cache_write=_first_published(
+                self._extra_rate(f"{cache_write}{suffix}"),
+                base.cache_write * input_price_ratio,
             ),
-            cache_write_long=_first(
+            cache_write_long=_first_published(
                 self._extra_rate(f"{cache_write}_above_1hr{suffix}"),
                 self._extra_rate(f"{cache_write}_above_12hr{suffix}"),
-                base.cache_write_long * scale,
+                base.cache_write_long * input_price_ratio,
             ),
         )
 

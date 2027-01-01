@@ -1,9 +1,6 @@
-"""Store token counts per request, then price them when showing a summary."""
-
 from tokenary import Usage, estimate
 
-# What an SDK returns as response.usage, here as plain dicts.
-responses = [
+sdk_usage_by_model = [
     (
         "claude-sonnet-4-5",
         {
@@ -26,12 +23,12 @@ responses = [
 
 stored = [
     {"model": model, "usage": Usage.from_provider(usage).model_dump()}
-    for model, usage in responses
+    for model, usage in sdk_usage_by_model
 ]
 
 total = 0.0
 for row in stored:
-    cost = estimate(row["model"], Usage(**row["usage"]))
+    cost = estimate(row["model"], Usage.model_validate(row["usage"]))
     if cost is None:
         print(f"{row['model']:<20} no price")
         continue

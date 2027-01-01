@@ -34,7 +34,12 @@ class TestBaseRates:
         assert pricing.rates(1) == TokenRates(0, 0, 0, 0, 0)
 
     @pytest.mark.parametrize(
-        "prices", [{}, {"input_cost_per_token": 1.0}, {"output_cost_per_token": 1.0}]
+        "prices",
+        [
+            pytest.param({}, id="no_rates"),
+            pytest.param({"input_cost_per_token": 1.0}, id="input_only"),
+            pytest.param({"output_cost_per_token": 1.0}, id="output_only"),
+        ],
     )
     def test_incomplete_prices_are_unpriced(self, prices: dict[str, float]) -> None:
         assert ModelPricing(**prices).rates(1) is None
@@ -82,9 +87,12 @@ class TestContextTiers:
 
 
 class TestMetadata:
+    def test_integral_upstream_floats_are_token_counts(self) -> None:
+        assert ModelPricing(max_input_tokens=128000.0).max_input_tokens == 128000
+
     def test_unknown_false_and_empty_stay_distinct(self) -> None:
         pricing = ModelPricing(
-            max_input_tokens=128000.0, supports_vision=False, supported_modalities=[]
+            max_input_tokens=128000, supports_vision=False, supported_modalities=[]
         )
         assert pricing.max_input_tokens == 128000
         assert pricing.max_output_tokens is None
